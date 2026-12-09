@@ -127,10 +127,24 @@ Rails.application.config.to_prepare do
 
       def qaydao_captain_paused?(conversation)
         return false if conversation.nil?
+        return true if qaydao_supplier_campaign_contact?(conversation)
         qaydao_recent_human_reply?(conversation) || qaydao_manual_pause_active?(conversation)
       rescue StandardError => e
         Rails.logger.warn("[qaydao-no-interrupt] pause check failed for conv ##{conversation&.id}: #{e.message}")
         false
+      end
+
+      # QAYDAO 2026-12-08 (supplier campaign): contacts recruited by the supplier
+      # campaign (contact custom attribute supplier_campaign = yes) are handled by
+      # Jehad via automation rule 12. Captain must NEVER answer them. The rule only
+      # opens the conversation AFTER message_created, so Captain used to race it and
+      # reply first. Checking here closes the race. Fail-open via the rescue in
+      # qaydao_captain_paused? (any error -> Captain behaves normally).
+      def qaydao_supplier_campaign_contact?(conversation)
+        attrs = conversation.contact&.custom_attributes
+        hit = attrs.is_a?(Hash) && attrs['supplier_campaign'].to_s.strip.downcase == 'yes'
+        Rails.logger.info("[qaydao-supplier-route] Captain silent on supplier-campaign conv ##{conversation.id}") if hit
+        hit
       end
 
       def qaydao_recent_human_reply?(conversation)
