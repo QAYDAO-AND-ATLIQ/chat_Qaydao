@@ -412,6 +412,53 @@ def _parse_date(v):
         return None
 
 
+# 2026-12-21 منع تكرار طلبات الاسترداد (قرار رامي): نفس رقم الطلب + نفس المبلغ + طلب قائم
+# (ليس مرفوضاً ولا ملغى) = تكرار يُرفض. السبب: إعادة الرفع من محادثة مختلفة كانت تُنشئ طلباً
+# ثانياً فيُحسب المبلغ مرتين في المستحق على الشركة (مثال: 332 و469 لنفس الطلب 264471740).
+# مبلغ مختلف لنفس الطلب مسموح (تعويض ثم نقص مثلاً: 121 و214).
+import unicodedata as _ud
+
+
+def _ascii_digits(v) -> str:
+    out = []
+    for ch in unicodedata_safe(v):
+        d = _ud.decimal(ch, None)
+        out.append(str(d) if d is not None else ch)
+    return "".join(out)
+
+
+def unicodedata_safe(v) -> str:
+    return _ud.normalize("NFKC", str(v or "")).replace("\u066c", ",").replace("\u066b", ".")
+
+
+def _order_key(v) -> str:
+    return re.sub(r"[^0-9]", "", _ascii_digits(v))
+
+
+def _amount_key(v):
+    m = re.search(r"[0-9][0-9,]*(?:\.[0-9]+)?", _ascii_digits(v))
+    if not m:
+        return None
+    try:
+        return round(float(m.group(0).replace(",", "")), 2)
+    except ValueError:
+        return None
+
+
+async def _find_duplicate(c, order_number, order_amount):
+    key, amt = _order_key(order_number), _amount_key(order_amount)
+    if len(key) < 6 or amt is None:
+        return None
+    rows = await c.fetch(
+        """SELECT id, status, order_number, order_amount FROM return_requests
+            WHERE status NOT IN ('rejected','cancelled') AND cancelled_at IS NULL"""
+    )
+    for r in rows:
+        if _order_key(r["order_number"]) == key and _amount_key(r["order_amount"]) == amt:
+            return r
+    return None
+
+
 @app.post("/returns/api/requests")
 async def create_or_update(body: ReturnIn, team: dict = Depends(require_team)):  # 2026-11-17: الإنشاء من فريقي فقط (رمز الخدمة) — نموذج الشات أُوقف
     validate_refund(body)
@@ -439,6 +486,20 @@ async def create_or_update(body: ReturnIn, team: dict = Depends(require_team)): 
                     ORDER BY id DESC LIMIT 1""",
                 body.conversation_id, body.order_number,
             )
+        # منع التكرار + قفل معاملة على رقم الطلب: نقرتان متزامنتان (كما في 576–580 بنفس الثانية) لا تمرّان معاً.
+        tx = None
+        if not existing:
+            tx = c.transaction()
+            await tx.start()
+            await c.execute("SELECT pg_advisory_xact_lock(hashtext('returns-dedup:' || $1))", _order_key(body.order_number))
+            dup = await _find_duplicate(c, body.order_number, body.order_amount)
+            if dup:
+                await tx.rollback()
+                raise HTTPException(
+                    409,
+                    f"يوجد طلب استرداد رقم {dup['id']} لنفس الطلب {(dup['order_number'] or '').strip()} وبنفس المبلغ "
+                    f"(الحالة: {STATUS_LABELS.get(dup['status'], dup['status'])}). لا تُنشئ طلباً مكرراً — عدّل الطلب القائم أو راجع المحاسب.",
+                )
         rc = _parse_date(body.return_created_at)
         oo = _parse_date(body.original_order_at)
         if existing:
@@ -471,6 +532,8 @@ async def create_or_update(body: ReturnIn, team: dict = Depends(require_team)): 
                 body.attachment_name, body.assignee, body.created_by,
                 method, ref,
             )
+        if tx is not None:
+            await tx.commit()
         return row_to_dict(r)
 
 
